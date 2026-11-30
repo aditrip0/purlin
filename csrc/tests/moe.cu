@@ -4,7 +4,7 @@
 //   toy   1 expert per GPU, top-1, T = 8192 tokens per GPU, H = 4096, one GEMM H -> 4096, tokens split evenly.
 //   qwen  one Qwen3-30B-A3B MoE layer on EP 4: T = 2048 tokens per GPU, H = 2048, 128 experts (32 per GPU), top-8,
 //         gate+up GEMM (H -> 2 x 768), relu(gate) * up, down GEMM (768 -> H), grouped over the 32 local experts.
-//         Routing: uniform random top-8.
+//         Routing: uniform random top-8, then the real per-layer expert counts in MOE_ROUTING (default moe_routing.csv).
 // Simplifications: routing weights are 1, relu instead of silu, and all values are small integers, so every fp32
 //   sum is exact and both paths give the same bits. Routing is built from per-expert counts: expert e gets a run of
 //   count_e consecutive tokens in a cyclic token order that interleaves the GPUs, so each GPU holds 1/4 of each
@@ -12,13 +12,15 @@
 // Steps: pack (each token once per destination GPU) -> dispatch -> expert (gather received rows by local expert,
 //   grouped GEMMs) -> reduce (sum a token's local experts) -> combine -> unpack (sum a token's results from all GPUs).
 // Times are ms per call on the slowest GPU; dg = dispatch + expert. The Purlin layer must equal the NCCL layer bit for bit.
-// Run: MOE_CONFIG=qwen mpirun -n 4 ./testMOE
+// Run: MOE_CONFIG=qwen MOE_ROUTING=tests/moe_routing.csv mpirun -n 4 ./testMOE
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
+#include <fstream>
 #include <functional>
 #include <numeric>
 #include <random>
+#include <sstream>
 #include <string>
 #include <vector>
 #include <cublas_v2.h>
@@ -134,6 +136,13 @@ void run() {
       for (int e : pick) ++c[e];
     }
     cases.push_back({"uniform", c});
+    std::ifstream f(std::getenv("MOE_ROUTING") ? std::getenv("MOE_ROUTING") : "moe_routing.csv"); std::string line;
+    for (std::getline(f, line); std::getline(f, line);) {  // name,pass,layer,busiest_over_mean,tokens_x_topk,e0..e127
+      std::stringstream ss(line); std::vector<std::string> v; for (std::string x; std::getline(ss, x, ',');) v.push_back(x);
+      std::vector<int> cnt; for (size_t i = 5; i < v.size(); ++i) cnt.push_back(std::stoi(v[i]));
+      cases.push_back({v[0] + "_p" + v[1] + "_l" + v[2], cnt});
+    }
+    if (cases.size() == 1 && !me) std::printf("no replay routing read (MOE_ROUTING)\n");
   } else {
     for (const double hot : {0.25}) {  // per source GPU: int(T * hot) tokens to GPU 0, the rest split evenly
       std::vector<int> cnt(world); cnt[0] = int(T * hot);
