@@ -1,7 +1,8 @@
 // MoE layer benchmark on 4 GPUs: pack -> dispatch AllToAllV -> expert GEMMs -> reduce -> combine AllToAllV -> unpack,
 // with NCCL or Purlin for both AllToAllVs.
 // Configs (MOE_CONFIG):
-//   toy   1 expert per GPU, top-1, T = 8192 tokens per GPU, H = 4096, one GEMM H -> 4096, tokens split evenly.
+//   toy   1 expert per GPU, top-1, T = 8192 tokens per GPU, H = 4096, one GEMM H -> 4096. A share `hot` of every
+//         GPU's tokens goes to GPU 0 (0.25 = uniform, 0.70).
 //   qwen  one Qwen3-30B-A3B MoE layer on EP 4: T = 2048 tokens per GPU, H = 2048, 128 experts (32 per GPU), top-8,
 //         gate+up GEMM (H -> 2 x 768), relu(gate) * up, down GEMM (768 -> H), grouped over the 32 local experts.
 //         Routing: uniform random top-8, then the real per-layer expert counts in MOE_ROUTING (default moe_routing.csv).
@@ -144,7 +145,7 @@ void run() {
     }
     if (cases.size() == 1 && !me) std::printf("no replay routing read (MOE_ROUTING)\n");
   } else {
-    for (const double hot : {0.25}) {  // per source GPU: int(T * hot) tokens to GPU 0, the rest split evenly
+    for (const double hot : {0.25, 0.70}) {  // per source GPU: int(T * hot) tokens to GPU 0, the rest split evenly
       std::vector<int> cnt(world); cnt[0] = int(T * hot);
       for (int d = 1; d < world; ++d) cnt[d] = (T - cnt[0]) / (world - 1);
       cnt[world - 1] += T - std::accumulate(cnt.begin(), cnt.end(), 0);

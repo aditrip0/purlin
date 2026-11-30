@@ -150,7 +150,7 @@ NVSHMEM_BOOTSTRAP=MPI NVSHMEM_REMOTE_TRANSPORT=none \
 `testMOE` times one MoE layer per GPU (pack, dispatch AllToAllV, expert GEMMs, reduce, combine AllToAllV, unpack)
 with NCCL or Purlin for both AllToAllVs, and checks that the Purlin layer equals the NCCL layer bit for bit.
 
-- `MOE_CONFIG=toy`: 1 expert per GPU, one 4096 × 4096 GEMM, tokens split evenly.
+- `MOE_CONFIG=toy`: 1 expert per GPU, one 4096 × 4096 GEMM, 25% (even) or 70% of tokens to GPU 0.
 - `MOE_CONFIG=qwen`: one Qwen3-30B-A3B MoE layer on EP 4 (32 experts per GPU, top-8, grouped cuBLAS GEMMs), random top-8 routing, then the real per-layer expert counts in
   `MOE_ROUTING` (default `moe_routing.csv`: median, p90 and worst layer from SGLang on H100).
 
