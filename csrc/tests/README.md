@@ -151,13 +151,14 @@ NVSHMEM_BOOTSTRAP=MPI NVSHMEM_REMOTE_TRANSPORT=none \
 with NCCL or Purlin for both AllToAllVs, and checks that the Purlin layer equals the NCCL layer bit for bit.
 
 - `MOE_CONFIG=toy`: 1 expert per GPU, one 4096 × 4096 GEMM, tokens split evenly.
-- `MOE_CONFIG=qwen`: one Qwen3-30B-A3B MoE layer on EP 4 (32 experts per GPU, top-8, grouped cuBLAS GEMMs), random top-8 routing.
+- `MOE_CONFIG=qwen`: one Qwen3-30B-A3B MoE layer on EP 4 (32 experts per GPU, top-8, grouped cuBLAS GEMMs), random top-8 routing, then the real per-layer expert counts in
+  `MOE_ROUTING` (default `moe_routing.csv`: median, p90 and worst layer from SGLang on H100).
 
 Needs 4 ranks:
 
 ```sh
 cmake --build cmake-build-release --target testMOE
-NVSHMEM_BOOTSTRAP=MPI NVSHMEM_REMOTE_TRANSPORT=none MOE_CONFIG=qwen \
+NVSHMEM_BOOTSTRAP=MPI NVSHMEM_REMOTE_TRANSPORT=none MOE_CONFIG=qwen MOE_ROUTING=tests/moe_routing.csv \
   mpirun -n 4 ./cmake-build-release/testMOE
 ```
 
