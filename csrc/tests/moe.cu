@@ -1,5 +1,5 @@
-// MoE layer benchmark on 4 GPUs: pack -> dispatch AllToAllV -> expert GEMMs -> reduce -> combine AllToAllV -> unpack,
-// with NCCL or Purlin for both AllToAllVs.
+// MoE layer benchmark on 4 GPUs: dispatch AllToAllV -> expert GEMMs -> combine AllToAllV, with the AllToAllV
+// ready flags (Mode A) letting expert GEMMs start as dispatch chunks land.
 // Configs (MOE_CONFIG):
 //   toy   1 expert per GPU, top-1, T = 8192 tokens per GPU, H = 4096, one GEMM H -> 4096. A share `hot` of every
 //         GPU's tokens goes to GPU 0 (0.25 = uniform, 0.70).
@@ -7,12 +7,15 @@
 //         gate+up GEMM (H -> 2 x 768), relu(gate) * up, down GEMM (768 -> H), grouped over the 32 local experts.
 //         Routing: uniform random top-8, then the real per-layer expert counts in MOE_ROUTING (default moe_routing.csv).
 // Simplifications: routing weights are 1, relu instead of silu, and all values are small integers, so every fp32
-//   sum is exact and both paths give the same bits. Routing is built from per-expert counts: expert e gets a run of
+//   sum is exact and all paths give the same bits. Routing is built from per-expert counts: expert e gets a run of
 //   count_e consecutive tokens in a cyclic token order that interleaves the GPUs, so each GPU holds 1/4 of each
 //   expert's tokens.
 // Steps: pack (each token once per destination GPU) -> dispatch -> expert (gather received rows by local expert,
 //   grouped GEMMs) -> reduce (sum a token's local experts) -> combine -> unpack (sum a token's results from all GPUs).
-// Times are ms per call on the slowest GPU; dg = dispatch + expert. The Purlin layer must equal the NCCL layer bit for bit.
+// Variants: nccl / purlin = NCCL / Purlin AllToAllV, then the expert step. batch/P = Purlin with readyFlags: each
+//   source GPU's received rows are cut into P pieces, and piece k's gather + GEMMs (all sources, all experts) run on a
+//   second stream once piece k has landed from every source. Output must equal the nccl variant's bit for bit.
+// Times are ms per call on the slowest GPU; dg = dispatch + expert.
 // Run: MOE_CONFIG=qwen MOE_ROUTING=tests/moe_routing.csv mpirun -n 4 ./testMOE
 #include <algorithm>
 #include <cstdio>
@@ -31,6 +34,7 @@
 #include <purlin/benchmark/purlin_runtime.cuh>
 #include <purlin/host/all2all.cuh>
 
+constexpr size_t CHUNK = purlin::host::All2AllVCodesign<purlin::normalizeArch<ARCH>(), 4>::CHUNK_SIZE;
 using bf16 = __nv_bfloat16;
 #define CK(x) do { auto e_ = (x); if (e_ != 0) { std::printf("error %d at line %d\n", int(e_), __LINE__); MPI_Abort(MPI_COMM_WORLD, 1); } } while (0)
 
@@ -69,6 +73,10 @@ __global__ void countDiff(const bf16* a, const bf16* b, size_t n, unsigned long 
   for (size_t i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += size_t(gridDim.x) * blockDim.x)
     c += reinterpret_cast<const uint16_t*>(a)[i] != reinterpret_cast<const uint16_t*>(b)[i];
   atomicAdd(bad, c);
+}
+// Holds its stream until chunk `chunk` of every source GPU in [p0, p1) has landed; the next kernel waits for it.
+__global__ void waitChunk(const __grid_constant__ purlin::Context ctx, int p0, int p1, int chunk) {
+  for (int p = p0; p < p1; ++p) purlin::awaitChunkV(ctx, p, chunk);
 }
 
 std::vector<void*> allocs;  // freed after each routing case
@@ -155,12 +163,17 @@ void run() {
   }
 
   const auto s1 = rt.stream;
+  cudaStream_t s2; CK(cudaStreamCreateWithFlags(&s2, cudaStreamNonBlocking));
+  cudaEvent_t go, done; CK(cudaEventCreateWithFlags(&go, cudaEventDisableTiming)); CK(cudaEventCreateWithFlags(&done, cudaEventDisableTiming));
   auto& ctx = rt.context;
+  const size_t flagBytes = sizeof(uint64_t) * world * purlin::READY_SLOTS;
+  uint64_t* flags; CK(cudaMalloc(&flags, flagBytes));
   ncclUniqueId id; if (!me) CK(ncclGetUniqueId(&id));
   MPI_Bcast(&id, sizeof(id), MPI_BYTE, 0, MPI_COMM_WORLD);
   ncclComm_t comm; CK(ncclCommInitRank(&comm, world, id, me));
-  cublasHandle_t h1; CK(cublasCreate(&h1)); CK(cublasSetStream(h1, s1));
-  CK(cublasSetMathMode(h1, cublasMath_t(CUBLAS_DEFAULT_MATH | CUBLAS_MATH_DISALLOW_REDUCED_PRECISION_REDUCTION)));
+  cublasHandle_t h1, h2; CK(cublasCreate(&h1)); CK(cublasCreate(&h2));
+  CK(cublasSetStream(h1, s1)); CK(cublasSetStream(h2, s2));
+  for (auto hd : {h1, h2}) CK(cublasSetMathMode(hd, cublasMath_t(CUBLAS_DEFAULT_MATH | CUBLAS_MATH_DISALLOW_REDUCED_PRECISION_REDUCTION)));
 
   // Buffers (rows x width): x, out [T x H]; xs, xr, y, cr [tokens x H]; xe [tokens*topk x H], h [.. x N1], a [.. x inter], eo [.. x H].
   const size_t maxE = size_t(tokens) * cfg.topk;
@@ -176,7 +189,7 @@ void run() {
   fill<<<1024, 256, 0, s1>>>(w1, size_t(El) * H * cfg.N1, cfg.N1, 1000 + me);
   if (cfg.inter) fill<<<1024, 256, 0, s1>>>(w2, size_t(El) * cfg.inter * H, H, 2000 + me);
 
-  if (!me) std::printf("config %s: T=%d H=%d experts=%d top-%d N1=%d inter=%d\n", name.c_str(), T, H, cfg.E, cfg.topk, cfg.N1, cfg.inter);
+  if (!me) std::printf("config %s: T=%d H=%d experts=%d top-%d N1=%d inter=%d chunk=%zu\n", name.c_str(), T, H, cfg.E, cfg.topk, cfg.N1, cfg.inter, CHUNK);
   if (!me) std::printf("case,variant,median_ms,min_ms,max_ms,vs_nccl,out_diffs\n");
   for (const auto& [cname, count] : cases) {
     const auto ex = route(count, tokens, cfg.topk, name == "qwen");
@@ -212,22 +225,38 @@ void run() {
     for (int d = 0; d < world; ++d) for (size_t i = 0; i < tok[me][d].size(); ++i) { packL.push_back({tok[me][d][i]}); unpackL[tok[me][d][i]].push_back(sOff[d] + int(i)); }
     const Csr packC = csr(packL), unpackC = csr(unpackL);
 
-    // Expert rows: xe rows ordered [local expert][source][row]; reduce sums a received row's xe rows.
-    Grouped g1, g2; std::vector<std::vector<int>> gl, red(rOff[world]);
-    for (int e = 0; e < El; ++e) {
-      const int off = int(gl.size());
-      for (int s = 0; s < world; ++s)
-        for (int i = 0; i < int(tok[s][me].size()); ++i) {
-          const int t = tok[s][me][i] * world + s;
-          for (int j = 0; j < cfg.topk; ++j) if (ex[size_t(t) * cfg.topk + j] == me * El + e) { red[rOff[s] + i].push_back(int(gl.size())); gl.push_back({rOff[s] + i}); }
+    // Expert plan for P pieces: xe rows ordered [piece][local expert][source][row]; reduce sums a received row's xe rows.
+    struct Piece { int x0, x1; std::vector<int> last; Grouped g1, g2; };
+    struct Plan { std::vector<Piece> pieces; Csr gather, reduce; };
+    const auto plan = [&](int P) {
+      Plan pl; std::vector<std::vector<int>> gl, red(rOff[world]);
+      for (int k = 0; k < P; ++k) {
+        Piece pc; pc.x0 = int(gl.size());
+        for (int s = 0; s < world; ++s) {
+          const int n = int(tok[s][me].size()), b = int(size_t(n) * (k + 1) / P);
+          pc.last.push_back(b > int(size_t(n) * k / P) ? int((size_t(b) * H * 2 - 1) / CHUNK) : -1);  // chunk with the piece's last row
         }
-      const int rows = int(gl.size()) - off;
-      if (!rows) continue;
-      g1.add(w1 + size_t(e) * H * cfg.N1, xe + size_t(off) * H, h + size_t(off) * cfg.N1, cfg.N1, rows, H);
-      if (cfg.inter) g2.add(w2 + size_t(e) * cfg.inter * H, a + size_t(off) * cfg.inter, eo + size_t(off) * H, H, rows, cfg.inter);
-    }
-    const int xeRows = int(gl.size()); g1.upload(); g2.upload();
-    const Csr gatherC = csr(gl), reduceC = csr(red);
+        for (int e = 0; e < El; ++e) {
+          const int off = int(gl.size());
+          for (int s = 0; s < world; ++s) {
+            const int n = int(tok[s][me].size());
+            for (int i = int(size_t(n) * k / P); i < int(size_t(n) * (k + 1) / P); ++i) {
+              const int t = tok[s][me][i] * world + s;
+              for (int j = 0; j < cfg.topk; ++j) if (ex[size_t(t) * cfg.topk + j] == me * El + e) { red[rOff[s] + i].push_back(int(gl.size())); gl.push_back({rOff[s] + i}); }
+            }
+          }
+          const int rows = int(gl.size()) - off;
+          if (!rows) continue;
+          pc.g1.add(w1 + size_t(e) * H * cfg.N1, xe + size_t(off) * H, h + size_t(off) * cfg.N1, cfg.N1, rows, H);
+          if (cfg.inter) pc.g2.add(w2 + size_t(e) * cfg.inter * H, a + size_t(off) * cfg.inter, eo + size_t(off) * H, H, rows, cfg.inter);
+        }
+        pc.x1 = int(gl.size()); pc.g1.upload(); pc.g2.upload();
+        pl.pieces.push_back(std::move(pc));
+      }
+      pl.gather = csr(gl); pl.reduce = csr(red);
+      return pl;
+    };
+    std::vector<std::pair<int, Plan>> plans; for (int P : {1, 2, 4, 8}) plans.push_back({P, plan(P)});
 
     const auto B = [](auto* p) { return reinterpret_cast<cuda::std::byte*>(p); };
     const auto gather = [&](bf16* o, const bf16* in, Csr c, int r0, int r1, int cols, cudaStream_t st) {
@@ -235,7 +264,15 @@ void run() {
     };
     const auto pack = [&] { gather(xs, x, packC, 0, sOff[world], H, s1); };
     const auto unpack = [&] { gather(out, cr, unpackC, 0, T, H, s1); };
-    const auto dispatchPurlin = [&] { ctx.vState = dState; purlin::all2allV<ARCH>(B(xs), B(xr), dSplits, dSplits + world, ctx, s1); };
+    const auto dispatchPurlin = [&](uint64_t* f) {
+      ctx.vState = dState; ctx.readyFlags = f;
+      if (f) {  // flags count up from 0 every call; s2's waiters may start only once they are zeroed
+        CK(cudaMemsetAsync(f, 0, flagBytes, s1));
+        CK(cudaEventRecord(go, s1)); CK(cudaStreamWaitEvent(s2, go));
+      }
+      purlin::all2allV<ARCH>(B(xs), B(xr), dSplits, dSplits + world, ctx, s1);
+      const auto c = ctx; ctx.readyFlags = nullptr; return c;
+    };
     const auto combinePurlin = [&] { ctx.vState = cState; purlin::all2allV<ARCH>(B(y), B(cr), dSplits + 2 * world, dSplits + 3 * world, ctx, s1); };
     const auto nccl = [&](auto* src, auto* dst, const std::vector<size_t>& s, const std::vector<size_t>& so,
                           const std::vector<size_t>& r, const std::vector<size_t>& ro) {
@@ -248,18 +285,29 @@ void run() {
     };
     const auto dispatchNccl = [&] { nccl(xs, xr, dSend, dSendOff, dRecv, dRecvOff); };
     const auto combineNccl = [&] { nccl(y, cr, cSend, cSendOff, cRecv, cRecvOff); };
-    const auto expert = [&] {
-      gather(xe, xr, gatherC, 0, xeRows, H, s1);
-      g1.run(h1);
-      if (cfg.inter && xeRows) { reluMul<<<1024, 256, 0, s1>>>(a, h, 0, xeRows, cfg.inter); g2.run(h1); }
+    // With fctx: each piece first waits until its rows have landed from every source.
+    const auto expert = [&](const Plan& pl, cudaStream_t st, cublasHandle_t hd, const purlin::Context* fctx) {
+      for (const auto& pc : pl.pieces) {
+        if (fctx) for (int s = 0; s < world; ++s) if (pc.last[s] >= 0) waitChunk<<<1, 32, 0, st>>>(*fctx, s, s + 1, pc.last[s]);
+        gather(xe, xr, pl.gather, pc.x0, pc.x1, H, st);
+        pc.g1.run(hd);
+        if (cfg.inter && pc.x1 > pc.x0) { reluMul<<<1024, 256, 0, st>>>(a, h, pc.x0, pc.x1, cfg.inter); pc.g2.run(hd); }
+      }
     };
-    const auto reduce = [&] { gather(y, eo, reduceC, 0, rOff[world], H, s1); };
-    const auto layer = [&](std::function<void()> dg, std::function<void()> comb) -> std::function<void()> {
-      return [&, dg, comb] { pack(); dg(); reduce(); comb(); unpack(); };
+    const Plan& seq = plans[0].second;
+    const auto expertSeq = [&] { expert(seq, s1, h1, nullptr); };
+    // all2allV is launched before any waiter: it needs all its CTAs resident at once.
+    const auto overlap = [&](const Plan& pl) {
+      const auto fctx = dispatchPurlin(flags);
+      expert(pl, s2, h2, &fctx);
+      CK(cudaEventRecord(done, s2)); CK(cudaStreamWaitEvent(s1, done));
+    };
+    const auto layer = [&](std::function<void()> dg, const Plan* pl, std::function<void()> comb) -> std::function<void()> {
+      return [&, dg, pl, comb] { pack(); dg(); gather(y, eo, pl->reduce, 0, rOff[world], H, s1); comb(); unpack(); };
     };
 
     // Reference output: NCCL layer.
-    layer([&] { dispatchNccl(); expert(); }, combineNccl)();
+    layer([&] { dispatchNccl(); expertSeq(); }, &seq, combineNccl)();
     CK(cudaMemcpyAsync(outRef, out, size_t(T) * H * 2, cudaMemcpyDeviceToDevice, s1));
     // Output elements differing from the reference over 5 layers, all GPUs; xr starts as 0xFF (NaN) so an early GEMM shows.
     const auto diffs = [&](const std::function<void()>& op) {
@@ -285,15 +333,21 @@ void run() {
     };
 
     struct V { std::string name; std::function<void()> op; long long diff = -1; std::vector<float> t = {}; };
-    std::vector<V> vs{{"pack", pack}, {"dispatch_nccl", dispatchNccl}, {"dispatch_purlin", dispatchPurlin}, {"expert", expert},
-                      {"reduce", reduce}, {"combine_nccl", combineNccl}, {"combine_purlin", combinePurlin}, {"unpack", unpack}};
-    const auto add = [&](const std::string& n, std::function<void()> dg, std::function<void()> comb) {
+    std::vector<V> vs{{"pack", pack}, {"dispatch_nccl", dispatchNccl}, {"dispatch_purlin", [&] { dispatchPurlin(nullptr); }},
+                      {"dispatch_purlin_flags", [&] { dispatchPurlin(flags); }}, {"expert", expertSeq},
+                      {"reduce", [&] { gather(y, eo, seq.reduce, 0, rOff[world], H, s1); }},
+                      {"combine_nccl", combineNccl}, {"combine_purlin", combinePurlin}, {"unpack", unpack}};
+    const auto add = [&](const std::string& n, std::function<void()> dg, const Plan& pl, std::function<void()> comb) {
       vs.push_back({"dg_" + n, dg});
-      const auto l = layer(dg, comb);
+      const auto l = layer(dg, &pl, comb);
       vs.push_back({"layer_" + n, l, n == "nccl" ? -1 : (long long)diffs(l)});
     };
-    add("nccl", [&] { dispatchNccl(); expert(); }, combineNccl);
-    add("purlin", [&] { dispatchPurlin(); expert(); }, combinePurlin);
+    add("nccl", [&] { dispatchNccl(); expertSeq(); }, seq, combineNccl);
+    add("purlin", [&] { dispatchPurlin(nullptr); expertSeq(); }, seq, combinePurlin);
+    for (size_t i = 1; i < plans.size(); ++i) {
+      const Plan* pl = &plans[i].second;
+      add("batch/" + std::to_string(plans[i].first), [&overlap, pl] { overlap(*pl); }, *pl, combinePurlin);
+    }
     constexpr int REPS = 5;  // interleaved rounds
     for (int r = 0; r < REPS; ++r) for (auto& v : vs) v.t.push_back(timeMs(v.op));
     std::vector<float> med; for (auto& v : vs) { std::sort(v.t.begin(), v.t.end()); med.push_back(v.t[REPS / 2]); }
@@ -306,7 +360,10 @@ void run() {
       if (ref > 0) std::printf("%.3f,", ref / med[i]); else std::printf("-,");
       if (v.diff >= 0) std::printf("%lld\n", v.diff); else std::printf("-\n");
     }
-    CK(cudaStreamSynchronize(s1));
+    const float idealDg = std::max(m("dispatch_purlin"), m("expert")), idealLayer = m("layer_purlin") - m("dg_purlin") + idealDg;
+    if (!me) std::printf("%s,dg_ideal,%.3f,-,-,%.3f,-\n%s,layer_ideal,%.3f,-,-,%.3f,-\n", cname.c_str(), idealDg, m("dg_nccl") / idealDg,
+                         cname.c_str(), idealLayer, m("layer_nccl") / idealLayer);
+    CK(cudaStreamSynchronize(s1)); CK(cudaStreamSynchronize(s2));
     for (auto* p : allocs) CK(cudaFree(p));
     allocs.clear();
   }
